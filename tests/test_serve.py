@@ -7,6 +7,7 @@ build + forecast contract end-to-end."""
 from __future__ import annotations
 
 import os
+import time
 
 import joblib
 import numpy as np
@@ -23,8 +24,13 @@ from insulink_predictor.models.events import (
 )
 from serve import app as serve
 
+_STEP_MS = 5 * 60 * 1000
+# A recent 5-min boundary: the service only serves the recent past, so the
+# fixtures live there too. Twelve hours back leaves room for the longest ramp.
+_RECENT_MS = (int(time.time() * 1000) // _STEP_MS - 144) * _STEP_MS
 
-def _ramp_grid(n: int = 40, start_ms: int = 1_700_000_000_000) -> pd.DataFrame:
+
+def _ramp_grid(n: int = 40, start_ms: int = _RECENT_MS) -> pd.DataFrame:
     """Aligned grid for one user: n buckets 5 min apart, glucose 100 -> ~160 mg/dL,
     with a carb+insulin event so the multi-channel (COB/IOB/therapy) path runs."""
     step_ms = 5 * 60 * 1000
@@ -105,7 +111,7 @@ def test_user_grid_folds_in_fresh_readings(monkeypatch):
     monkeypatch.setattr(serve, "_engine", lambda: None)
     monkeypatch.setattr(serve, "fetch_tables", lambda *a, **k: {})  # DB has nothing
     step_ms = 5 * 60 * 1000
-    start_ms = 1_700_000_100_000  # on a 5-min boundary (align rounds to nearest)
+    start_ms = _RECENT_MS  # on a 5-min boundary (align rounds to nearest)
     readings = [
         serve.Reading(ts=start_ms + i * step_ms, mgdl=100.0 + i) for i in range(30)
     ]
@@ -119,7 +125,7 @@ def test_user_grid_readings_win_over_overlapping_db_bucket(monkeypatch):
     """A reading and a DB row in the same 5-min bucket must not be averaged/doubled."""
     monkeypatch.setattr(serve, "_engine", lambda: None)
     step_ms = 5 * 60 * 1000
-    start = 1_700_000_100_000  # on a 5-min boundary
+    start = _RECENT_MS  # on a 5-min boundary
     db_ts = [start + i * step_ms for i in range(5)]  # buckets 0..4, all value 100
     ge = pd.DataFrame(
         {"user_id": ["u1"] * 5, "recorded_at": db_ts, "value": [100.0] * 5}
@@ -139,6 +145,78 @@ def test_user_grid_readings_win_over_overlapping_db_bucket(monkeypatch):
     assert len(grid) == 6  # buckets 0..5, no duplicate row for the overlap
     assert _val(4) == 150.0  # reading wins over the DB's 100 (not mean 125)
     assert _val(5) == 160.0  # fresh reading extends the tip
+
+
+def _grid_from_readings(monkeypatch, readings) -> pd.DataFrame | None:
+    """The grid ``readings`` alone produce, with an empty database behind them."""
+    monkeypatch.setattr(serve, "_engine", lambda: None)
+    monkeypatch.setattr(serve, "fetch_tables", lambda *a, **k: {})
+    return serve._user_grid("u1", readings)
+
+
+@pytest.mark.parametrize(
+    "stray_ms",
+    [
+        0,
+        _RECENT_MS - (serve.SERVE_WINDOW_DAYS + 1) * 24 * 3_600_000,
+        _RECENT_MS + 365 * 24 * 3_600_000,
+        10**30,
+    ],
+)
+def test_user_grid_ignores_a_reading_outside_the_serving_window(monkeypatch, stray_ms):
+    """One stray timestamp must not stretch the grid, nor cost the request."""
+    readings = [
+        serve.Reading(ts=_RECENT_MS + i * _STEP_MS, mgdl=100.0 + i) for i in range(6)
+    ]
+    grid = _grid_from_readings(
+        monkeypatch, [*readings, serve.Reading(ts=stray_ms, mgdl=120.0)]
+    )
+    assert len(grid) == 6
+    assert int(grid["ts_utc"].iloc[-1].timestamp() * 1000) == readings[-1].ts
+
+
+def test_user_grid_accepts_a_reading_slightly_ahead_of_the_clock(monkeypatch):
+    """A phone running a little fast still anchors the forecast."""
+    ahead_ms = int(time.time() * 1000) + serve.READING_LEAD_MS // 2
+    grid = _grid_from_readings(monkeypatch, [serve.Reading(ts=ahead_ms, mgdl=110.0)])
+    assert len(grid) == 1
+
+
+@pytest.mark.parametrize("mgdl", [1.0, 19.9, 500.1, 1e12, -5.0])
+def test_user_grid_ignores_an_implausible_reading(monkeypatch, mgdl):
+    """An out-of-range value is dropped and leaves the DB bucket it covers alone."""
+    monkeypatch.setattr(serve, "_engine", lambda: None)
+    stored = pd.DataFrame(
+        {"user_id": ["u1"], "recorded_at": [_RECENT_MS], "value": [100.0]}
+    )
+    monkeypatch.setattr(
+        serve, "fetch_tables", lambda *a, **k: {"glucose_entries": stored}
+    )
+    grid = serve._user_grid("u1", [serve.Reading(ts=_RECENT_MS, mgdl=mgdl)])
+    assert grid["glucose_mgdl"].tolist() == [100.0]
+
+
+def test_user_grid_is_empty_when_every_reading_is_dropped(monkeypatch):
+    assert _grid_from_readings(monkeypatch, [serve.Reading(ts=0, mgdl=120.0)]) is None
+
+
+def test_predict_request_refuses_more_readings_than_the_cap():
+    from pydantic import ValidationError
+
+    reading = {"ts": _RECENT_MS, "mgdl": 100.0}
+    serve.PredictRequest(user_id="u1", readings=[reading] * serve.MAX_READINGS)
+    with pytest.raises(ValidationError):
+        serve.PredictRequest(
+            user_id="u1", readings=[reading] * (serve.MAX_READINGS + 1)
+        )
+
+
+@pytest.mark.parametrize("mgdl", [float("nan"), float("inf"), "NaN", "-Infinity"])
+def test_a_reading_that_is_not_a_finite_number_is_refused(mgdl):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        serve.Reading(ts=_RECENT_MS, mgdl=mgdl)
 
 
 @pytest.mark.parametrize("horizon", [30, 60])
@@ -360,6 +438,58 @@ def test_backtest_reads_history_before_the_window(monkeypatch, tiny_model):
     )
 
     assert reads[0] < pd.Timestamp(bounds["since"], unit="ms", tz="UTC")
+
+
+def _replayed_bounds(monkeypatch, tiny_model, **bounds) -> tuple:
+    """The ``(since, until)`` the endpoint hands on for the given request bounds."""
+    seen: list = []
+    monkeypatch.setattr(serve, "_model_for", lambda uid: tiny_model)
+    monkeypatch.setattr(
+        serve,
+        "backtest",
+        lambda uid, horizon, since, until, model: (
+            seen.append((since, until)),
+            [{"ts": 0, "mgdl": 100.0, "anchor_mgdl": 100.0}],
+        )[1],
+    )
+    serve.backtest_endpoint(serve.BacktestRequest(user_id="u1", **bounds))
+    return seen[0]
+
+
+@pytest.mark.parametrize("since_ms", [0, 1_000_000_000_000, -(10**30)])
+def test_backtest_never_replays_more_than_the_longest_window(
+    monkeypatch, tiny_model, since_ms
+):
+    since, _ = _replayed_bounds(monkeypatch, tiny_model, since=since_ms)
+    longest = pd.Timedelta(days=serve.BACKTEST_MAX_DAYS)
+    assert pd.Timestamp.utcnow() - since <= longest + pd.Timedelta(minutes=1)
+
+
+def test_backtest_keeps_a_window_inside_the_longest_one(monkeypatch, tiny_model):
+    since_ms = _RECENT_MS - 7 * 24 * 3_600_000
+    since, until = _replayed_bounds(
+        monkeypatch, tiny_model, since=since_ms, until=_RECENT_MS
+    )
+    assert int(since.timestamp() * 1000) == since_ms
+    assert int(until.timestamp() * 1000) == _RECENT_MS
+
+
+@pytest.mark.parametrize("until_ms", [_RECENT_MS + 365 * 24 * 3_600_000, 10**30])
+def test_backtest_does_not_reach_past_the_present(monkeypatch, tiny_model, until_ms):
+    since, until = _replayed_bounds(monkeypatch, tiny_model, until=until_ms)
+    assert until <= pd.Timestamp.utcnow()
+    assert until - since == pd.Timedelta(hours=24)
+
+
+def test_backtest_without_bounds_replays_the_last_day(monkeypatch, tiny_model):
+    since, until = _replayed_bounds(monkeypatch, tiny_model)
+    assert until is None
+    assert pd.Timestamp.utcnow() - since < pd.Timedelta(hours=24, minutes=1)
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+def test_the_interactive_docs_are_switched_off(path):
+    assert path not in {route.path for route in serve.app.routes}
 
 
 def test_backtest_404_when_user_has_no_model(monkeypatch):
