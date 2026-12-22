@@ -212,6 +212,38 @@ def test_a_missing_table_is_skipped_not_fatal(monkeypatch):
     assert "glucose_entries" in out  # the other tables still came back
 
 
+def _settings_query(monkeypatch, user_ids) -> tuple[str, dict]:
+    """The ``user_settings`` statement and its parameters for one fetch."""
+    from insulink_predictor.data import load as load_module
+
+    seen: dict = {}
+
+    def fake_read_sql(sql, engine, params=None):
+        seen[str(sql)] = params or {}
+        return pd.DataFrame({"recorded_at": [_epoch_ms("2024-06-01T06:00:00Z")]})
+
+    monkeypatch.setattr(load_module.pd, "read_sql", fake_read_sql)
+    load_module.fetch_tables(
+        Config(), engine=object(), since="2024-06-01", user_ids=user_ids
+    )
+    return next(item for item in seen.items() if "user_settings" in item[0])
+
+
+def test_settings_are_read_for_the_requested_users_only(monkeypatch):
+    """The settings read carries the user filter as a bound parameter."""
+    statement, params = _settings_query(monkeypatch, ["u1"])
+    assert "user_id = ANY(:uids)" in statement
+    assert params == {"uids": ["u1"]}
+
+
+def test_settings_are_read_for_everyone_without_a_user_filter(monkeypatch):
+    """The nightly retrain passes no users and has no time column to filter on."""
+    statement, params = _settings_query(monkeypatch, None)
+    assert "ANY" not in statement
+    assert ":since" not in statement
+    assert params == {}
+
+
 def test_daily_aggregate_steps_are_excluded():
     """A daily STEPS total must NOT be mapped into the intraday steps channel."""
     cfg = Config()

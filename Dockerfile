@@ -22,4 +22,4 @@ COPY config ./config
 COPY serve ./serve
 
 EXPOSE 8000
-CMD ["uv", "run", "uvicorn", "serve.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uv", "run", "--no-sync", "uvicorn", "serve.app:app", "--host", "0.0.0.0", "--port", "8000"]

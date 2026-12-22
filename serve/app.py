@@ -49,6 +49,7 @@ import datetime
 import hmac
 import logging
 import os
+import time
 from contextlib import asynccontextmanager, suppress
 
 import joblib
@@ -60,6 +61,7 @@ from pydantic import BaseModel, Field
 from insulink_predictor.config import load_config
 from insulink_predictor.data.align import align
 from insulink_predictor.data.load import (
+    PLAUSIBLE_GLUCOSE_MGDL,
     assemble_raw,
     connect,
     fetch_tables,
@@ -116,16 +118,30 @@ USER_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 # Guards POST /admin/retrain; unset leaves the endpoint switched off.
 _ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 
+# The most readings one /predict request may carry: a day of catch-up at the
+# 5 minute cadence, far above the handful the app sends after a sync outage.
+MAX_READINGS = 288
+
+# How far ahead of this clock a reading may be stamped, for a phone running fast.
+READING_LEAD_MS = 10 * 60 * 1000
+
+# The widest window one /backtest request may replay. The API floors ``since``
+# at the same distance; this side holds the bound on its own.
+BACKTEST_MAX_DAYS = 90
+
+_DAY_MS = 24 * 60 * 60 * 1000
+
 
 class Reading(BaseModel):
     ts: int  # epoch milliseconds
-    mgdl: float
+    mgdl: float = Field(allow_inf_nan=False)
 
 
 class PredictRequest(BaseModel):
     user_id: str = Field(pattern=USER_ID_PATTERN)
     horizon_min: int = 30
-    readings: list[Reading] = []  # freshest glucose not yet ingested by the DB
+    # Freshest glucose not yet ingested by the DB.
+    readings: list[Reading] = Field(default=[], max_length=MAX_READINGS)
 
 
 class BacktestRequest(BaseModel):
@@ -163,6 +179,26 @@ def _model_for(user_id: str) -> dict | None:
     return _user_model_cache[user_id][1]
 
 
+def _usable_readings(readings: list[Reading], since: pd.Timestamp) -> list[Reading]:
+    """The readings that may join the grid: inside the read window, plausible.
+
+    The grid spans the whole glucose time range, so one reading stamped far in
+    the past or the future would stretch it over every bucket in between. A
+    reading older than ``since`` or more than ``READING_LEAD_MS`` ahead of the
+    clock is therefore dropped, and so is one outside ``PLAUSIBLE_GLUCOSE_MGDL``,
+    which the pipeline would blank anyway. Dropping keeps the request served
+    from the remaining readings and the DB instead of failing it as a whole.
+    """
+    earliest_ms = int(since.timestamp() * 1000)
+    latest_ms = int(time.time() * 1000) + READING_LEAD_MS
+    lowest, highest = PLAUSIBLE_GLUCOSE_MGDL
+    return [
+        reading
+        for reading in readings
+        if earliest_ms <= reading.ts <= latest_ms and lowest <= reading.mgdl <= highest
+    ]
+
+
 def _user_grid(
     user_id: str, readings: list[Reading], since: pd.Timestamp | None = None
 ) -> pd.DataFrame | None:
@@ -184,6 +220,7 @@ def _user_grid(
     a weeks-old tip, which is the right answer either way.
     """
     since = since or pd.Timestamp.utcnow() - pd.Timedelta(days=SERVE_WINDOW_DAYS)
+    readings = _usable_readings(readings, since)
     tables = fetch_tables(_CFG, engine=_engine(), since=since, user_ids=[user_id])
     if readings:
         tip = pd.DataFrame(
@@ -427,7 +464,15 @@ async def lifespan(app: FastAPI):
                 await t
 
 
-app = FastAPI(title="insulink-predictor", lifespan=lifespan)
+# No interactive docs and no schema: nothing reads them, and they would describe
+# endpoints that take no credentials to whatever can reach this service.
+app = FastAPI(
+    title="insulink-predictor",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 
 @app.get("/")
@@ -480,11 +525,29 @@ def predict(req: PredictRequest) -> dict:
     }
 
 
-def _bound(epoch_ms: int | None) -> pd.Timestamp | None:
-    """One request bound as a UTC timestamp, ``None`` when the caller omitted it."""
-    if epoch_ms is None:
-        return None
-    return pd.Timestamp(epoch_ms, unit="ms", tz="UTC")
+def _backtest_window(
+    since_ms: int | None, until_ms: int | None
+) -> tuple[pd.Timestamp, pd.Timestamp | None]:
+    """The request bounds as UTC timestamps, held inside the replayable range.
+
+    Both bounds are clamped to ``BACKTEST_MAX_DAYS`` back at the earliest and the
+    present at the latest, so no request replays more history than that however
+    it is phrased. An omitted ``until`` stays ``None`` (the grid tip), an omitted
+    ``since`` is a day before the end.
+    """
+    now_ms = int(time.time() * 1000)
+    floor_ms = now_ms - BACKTEST_MAX_DAYS * _DAY_MS
+
+    def clamp(epoch_ms: int) -> int:
+        return min(max(epoch_ms, floor_ms), now_ms)
+
+    end_ms = None if until_ms is None else clamp(until_ms)
+    start_ms = clamp((end_ms or now_ms) - _DAY_MS if since_ms is None else since_ms)
+
+    def stamp(epoch_ms: int | None) -> pd.Timestamp | None:
+        return None if epoch_ms is None else pd.Timestamp(epoch_ms, unit="ms", tz="UTC")
+
+    return stamp(start_ms), stamp(end_ms)
 
 
 @app.post("/backtest")
@@ -501,10 +564,7 @@ def backtest_endpoint(req: BacktestRequest) -> dict:
             404,
             f"no model for user {req.user_id} (not trained yet / insufficient data)",
         )
-    until = _bound(req.until)
-    since = _bound(req.since) or (
-        (until or pd.Timestamp.utcnow()) - pd.Timedelta(hours=24)
-    )
+    since, until = _backtest_window(req.since, req.until)
     points = backtest(req.user_id, req.horizon_min, since, until, model)
     if not points:
         raise HTTPException(404, f"no forecastable data for user {req.user_id}")

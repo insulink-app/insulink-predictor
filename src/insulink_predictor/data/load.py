@@ -130,10 +130,16 @@ def to_mgdl(values: pd.Series, source_unit: str) -> pd.Series:
     return v * MMOL_TO_MGDL if unit == "mmol/L" else v
 
 
+# The glucose a CGM can physically report, mg/dL. Anything outside is a
+# placeholder or a glitch, never a value to learn from or forecast on.
+PLAUSIBLE_GLUCOSE_MGDL = (20.0, 500.0)
+
+
 def _plausible_glucose(values: pd.Series) -> np.ndarray:
     """NaN out non-physiological glucose (e.g. the 1.0 no-reading placeholder)."""
     v = pd.to_numeric(values, errors="coerce").to_numpy(dtype=float)
-    return np.where((v >= 20.0) & (v <= 500.0), v, np.nan)
+    lowest, highest = PLAUSIBLE_GLUCOSE_MGDL
+    return np.where((v >= lowest) & (v <= highest), v, np.nan)
 
 
 def _plausible_hr(values) -> np.ndarray:
@@ -536,13 +542,13 @@ def fetch_tables(
         secs = int(pd.Timestamp(since).timestamp())
         since_epoch = secs * 1000 if ts_unit == "ms" else secs
 
-    def where(time_col: str) -> tuple[str, dict]:
+    def where(time_col: str | None) -> tuple[str, dict]:
         clauses, params = [], {}
         if pg.only_compliant:
             clauses.append(
                 f"user_id IN (SELECT id FROM {_q(pg.db_schema, 'users')} WHERE compliant = true)"
             )
-        if since_epoch is not None:
+        if since_epoch is not None and time_col is not None:
             clauses.append(f"{time_col} >= :since")
             params["since"] = since_epoch
         if user_ids:
@@ -590,16 +596,14 @@ def fetch_tables(
         except ProgrammingError as exc:
             log.warning("table %s unavailable, skipping: %s", name, exc.orig or exc)
 
-    # user_settings has no recorded_at → fetch per user (for ISF/ICR therapy features)
-    ucl = (
-        " WHERE user_id IN (SELECT id FROM %s WHERE compliant = true)"
-        % _q(pg.db_schema, "users")
-        if pg.only_compliant
-        else ""
-    )
+    # user_settings has no recorded_at, so only the user and compliance filters
+    # apply (for ISF/ICR therapy features).
+    clause, params = where(None)
+    settings = _q(pg.db_schema, "user_settings")
     out["user_settings"] = pd.read_sql(
-        text(f"SELECT user_id, content FROM {_q(pg.db_schema, 'user_settings')}{ucl}"),
+        text(f"SELECT user_id, content FROM {settings}{clause}"),
         engine,
+        params=params,
     )
     return out
 
